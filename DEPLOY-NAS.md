@@ -153,11 +153,11 @@ is a single self-contained `.db` file written with SQLite's `VACUUM INTO`; nothi
 appear beside it.
 
 To back up off the NAS entirely, copy one folder: `/volume1/docker/appdata/networth/data`
-(the live database and its backups). Or just use **History → Backups &
+(the live database and its backups). Or just use **Settings → Backups &
 export → Download** now and then, which pulls a single self-contained file to whatever device
 you're on.
 
-**Restore** a backup — easiest from the app: **History → Backups & export → Restore**, type
+**Restore** a backup — easiest from the app: **Settings → Backups → Restore**, type
 `RESTORE` to confirm. Your current data is saved as a `pre-restore` copy first, and the file is
 integrity-checked before anything is overwritten, so it's reversible.
 
@@ -205,13 +205,13 @@ overwritten", someone edited a tracked file on the NAS (usually `docker-compose.
 
 If the app ever comes up **blank** after an update, don't re-enter anything: the data volume
 isn't the one it used before. The startup log says so explicitly and names the host folder,
-automatic backups pause themselves so your good copies aren't overwritten, and **History →
-Backups & export** shows an item count against every backup so you can see which ones still
+automatic backups pause themselves so your good copies aren't overwritten, and **Settings →
+Backups** shows an item count against every backup so you can see which ones still
 have your data in them. Check that `NETWORTH_DATA` in `.env` is
 `/volume1/docker/appdata/networth/data`.
 
 As well as the folder copy in step 1 above, you can take an off-NAS copy before any update:
-**History → Backups & export → Back up now**, then **Download**.
+**Settings → Backups → Back up now**, then **Download**.
 
 `scripts/deploy.sh` (rsync from your computer) still works as a fallback for a NAS folder that
 isn't a git clone. Don't use it on the clone: it would leave the working tree out of step with
@@ -250,7 +250,7 @@ sudo cp -a $A $A.pre-upgrade-$(date +%F)
    ```
 
 5. Check the log says `Using the database at … (host folder: /volume1/docker/appdata/networth/data)`
-   with your usual item count, and that **History → Backups & export** lists your old backups.
+   with your usual item count, and that **Settings → Backups** lists your old backups.
    Then delete the `networth.pre-upgrade-…` copy by hand.
 
 If you skip step 3, the app starts on an empty database in the repo's `data/` folder, and the
@@ -296,7 +296,7 @@ sudo docker compose run --rm networth python -m app.reset --yes
 | `APP_PASSWORD is still the placeholder` | Step 3 not done | Set a real passphrase in `.env`, or delete the line to have one generated |
 | Port 8000 already used | Something else on the NAS has it | Change to `"8001:8000"` in the compose file |
 | Prices show "not fetched" | NAS can't reach the internet, or the ticker is wrong | Check outbound access; try Refresh all prices |
-| App is blank after an update — everything gone | `/data` isn't your data folder, so it started on an empty database | `docker logs networth` says so outright. Don't re-enter anything: **History → Backups & export**, restore the newest backup with a non-zero item count. Automatic backups pause while empty, so nothing was overwritten. |
+| App is blank after an update — everything gone | `/data` isn't your data folder, so it started on an empty database | `docker logs networth` says so outright. Don't re-enter anything: **Settings → Backups**, restore the newest backup with a non-zero item count. Automatic backups pause while empty, so nothing was overwritten. |
 | Restored a backup and a page 500s | Old backup, older schema | Fixed — restore now re-runs the schema migration. Rebuild if you're on an older image. |
 | Signed out after every restart | Data folder not persisting the session secret | The log names the path and the uid — usually `user:` doesn't match the folder owner (step 2) |
 | Your passphrase stopped working; log says a passphrase was generated | `.env` wasn't read: started with a different compose file, or from another folder | Run from the project folder: `cd /volume1/docker/apps/networth && sudo docker compose up -d --build`. |

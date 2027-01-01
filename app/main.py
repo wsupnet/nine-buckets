@@ -6,13 +6,14 @@ from datetime import datetime, timezone
 from urllib.parse import quote_plus
 
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from jinja2.filters import do_round
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import auth, config, importer, jobs, prices
+from . import auth, config, importer, jobs, prices, settings
 from .db import (DB_PATH, check_writable, connect, db_session, init_db, now_iso,
                   seed_demo_data)
 from .model import (
@@ -41,6 +42,7 @@ from .model import (
     snapshot_series_monthly,
     take_snapshot,
 )
+from .version import RELEASES, VERSION
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -88,7 +90,7 @@ def warn_if_data_lost():
             "=" * 72 + "\n"
             "  The database is EMPTY, but a backup on disk holds %d item(s).\n"
             "  The /data volume probably did not survive the last update.\n"
-            "  DO NOT re-enter your data. Go to History -> Backups & export and\n"
+            "  DO NOT re-enter your data. Go to Settings -> Backups and\n"
             "  restore the newest backup with a non-zero item count.\n"
             "  Automatic backups are paused while the database is empty, so the\n"
             "  good copies will not be overwritten.\n" + "=" * 72,
@@ -145,6 +147,13 @@ def report_data_location():
 async def lifespan(app: FastAPI):
     init_db()
     report_data_location()
+    if not DB_EXISTED_AT_START:
+        # A first install has nothing to compare against, so no release is news.
+        conn = connect()
+        try:
+            settings.mark_seen(conn)
+        finally:
+            conn.close()
     if config.SEED_DEMO:
         log.warning("SEED_DEMO is on — inserting demo data into an empty database")
         seed_demo_data()
@@ -270,6 +279,8 @@ def render(request, name, **ctx):
     conn = connect()
     try:
         p = portfolio(conn)
+        prefs = settings.load(conn)
+        news = settings.unseen(conn)
         currencies = [
             r["currency"]
             for r in conn.execute(
@@ -296,6 +307,9 @@ def render(request, name, **ctx):
             "metals": prices.METALS,
             "units": UNIT_LABELS,
             "auth_enabled": config.AUTH_ENABLED,
+            "prefs": prefs,
+            "news": news,
+            "version": VERSION,
             "flash": request.query_params.get("msg"),
             "error": request.query_params.get("err"),
             **ctx,
@@ -315,16 +329,25 @@ def healthz(conn=Depends(db_session)):
     return {"ok": True}
 
 
-@app.get("/login")
-def login_form(request: Request, next: str = "/", error: str = ""):
-    next = auth.safe_next(next)
-    if not config.AUTH_ENABLED or request.session.get("auth"):
-        return RedirectResponse(next, 303)
-    # `error` is deliberately not rendered from the URL: only this app's own
-    # messages belong on the sign-in page.
+def login_page(request, nxt, error="", status_code=200):
+    conn = connect()
+    try:
+        prefs = settings.load(conn)
+    finally:
+        conn.close()
     return templates.TemplateResponse(
-        request, "login.html", {"next": next, "error": ""}
+        request, "login.html", {"next": nxt, "error": error, "prefs": prefs},
+        status_code=status_code,
     )
+
+
+@app.get("/login")
+def login_form(request: Request, next: str = "/"):
+    next = auth.safe_next(next)
+    if not config.AUTH_ENABLED or auth.signed_in(request):
+        return RedirectResponse(next, 303)
+    # No message is taken from the URL: only this app's own belong on this page.
+    return login_page(request, next)
 
 
 @app.post("/login")
@@ -334,26 +357,20 @@ async def login(request: Request):
     nxt = auth.safe_next(form.get("next"))
 
     ip = auth._client_ip(request)
-    wait = auth.is_throttled(ip)
+    wait = auth.begin_attempt(ip)
     if wait:
-        return templates.TemplateResponse(
-            request, "login.html",
-            {"next": nxt, "error": f"Too many attempts. Try again in {wait} seconds."},
-            status_code=429,
-        )
+        return login_page(
+            request, nxt, f"Too many attempts. Try again in {wait} seconds.", 429)
 
-    if auth.check_password(form.get("password") or ""):
+    # Checking a hashed passphrase is slow on purpose, so keep it off the event loop.
+    if await run_in_threadpool(auth.check_password, form.get("password") or ""):
         auth.clear_failures(ip)
-        request.session["auth"] = True
+        auth.sign_in(request)
         request.session["since"] = now_iso()
         return RedirectResponse(nxt, 303)
 
-    auth.record_failure(ip)
-    return templates.TemplateResponse(
-        request, "login.html",
-        {"next": nxt, "error": "Incorrect passphrase."},
-        status_code=401,
-    )
+    auth.log_failure(ip)
+    return login_page(request, nxt, "Incorrect passphrase.", 401)
 
 
 @app.post("/logout")
@@ -363,6 +380,12 @@ def logout(request: Request):
 
 
 @app.get("/")
+def start(conn=Depends(db_session)):
+    """The bare address opens whichever page was chosen in Settings."""
+    return RedirectResponse("/" + settings.load(conn)["start_page"], 303)
+
+
+@app.get("/dashboard")
 def dashboard(request: Request, conn=Depends(db_session)):
     series = snapshot_series_monthly(conn, BUCKET_COLORS)
     return render(request, "dashboard.html", nav="dashboard", series=series)
@@ -1285,7 +1308,96 @@ def history_page(request: Request, conn=Depends(db_session)):
         for r in conn.execute("SELECT * FROM snapshots ORDER BY taken_at DESC, id DESC")
     ]
     series = snapshot_series_monthly(conn, BUCKET_COLORS)
+    for s in snaps:
+        s["date_only"] = (s["taken_at"] or "")[:10]
+    return render(request, "history.html", nav="history", snaps=snaps, series=series)
 
+
+# ------------------------------------------------------------------------
+# Settings
+# ------------------------------------------------------------------------
+
+def _settings_redirect(section, key, message):
+    path = "/settings" + (f"/{section}" if section else "")
+    return RedirectResponse(f"{path}?{key}={quote_plus(message)}", 303)
+
+
+@app.get("/settings")
+def settings_page(request: Request):
+    return render(request, "settings.html", nav="settings", section="general",
+                  choices=settings.CHOICES, numbers=settings.NUMBERS,
+                  refresh_enabled=config.REFRESH_ENABLED,
+                  backup_enabled=config.BACKUP_ENABLED)
+
+
+@app.post("/settings/appearance")
+def save_appearance(request: Request, layout: str = Form(...), theme: str = Form(...),
+                    start_page: str = Form(...), conn=Depends(db_session)):
+    # The page saves with fetch(); without JavaScript it's an ordinary form.
+    inline = "application/json" in request.headers.get("accept", "")
+    try:
+        settings.save(conn, {"layout": layout, "theme": theme, "start_page": start_page})
+    except ValueError as exc:
+        if inline:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return _settings_redirect("", "err", str(exc))
+    if inline:
+        return {"ok": True}
+    return _settings_redirect("", "msg", "Settings saved")
+
+
+@app.post("/settings/schedule")
+def save_schedule(refresh_hours: str = Form(""), backup_hours: str = Form(""),
+                  backup_days: str = Form(""), conn=Depends(db_session)):
+    try:
+        settings.save(conn, {"refresh_hours": refresh_hours, "backup_hours": backup_hours,
+                             "backup_days": backup_days})
+    except ValueError as exc:
+        return _settings_redirect("", "err", str(exc))
+    jobs.load_schedule()
+    return _settings_redirect("", "msg", "Schedule saved")
+
+
+@app.get("/settings/passphrase")
+def passphrase_page(request: Request):
+    return render(request, "settings.html", nav="settings", section="passphrase",
+                  min_password=config.MIN_PASSWORD)
+
+
+@app.post("/settings/passphrase")
+def change_passphrase(request: Request, current: str = Form(""), new: str = Form(""),
+                      confirm: str = Form("")):
+    if not config.AUTH_ENABLED:
+        return _settings_redirect("passphrase", "err", "Sign-in is turned off")
+    problem = auth.password_problem(new, confirm)
+    if problem:
+        return _settings_redirect("passphrase", "err", problem)
+    # Same throttle as signing in, or an unlocked browser could be used to guess here.
+    ip = auth._client_ip(request)
+    wait = auth.begin_attempt(ip)
+    if wait:
+        return _settings_redirect("passphrase", "err",
+                                  f"Too many attempts. Try again in {wait} seconds.")
+    if not auth.check_password(current):
+        auth.log_failure(ip)
+        return _settings_redirect("passphrase", "err", "The current passphrase is incorrect")
+    auth.clear_failures(ip)
+    if new == current:
+        return _settings_redirect("passphrase", "err", "That is already your passphrase")
+    try:
+        auth.set_password(new)
+    except OSError as exc:
+        log.error("could not save the new passphrase: %s", exc)
+        return _settings_redirect("passphrase", "err",
+                                  "Couldn't save the new passphrase, so nothing changed. "
+                                  "Check that the data folder is writable.")
+    auth.sign_in(request)
+    return _settings_redirect("passphrase", "msg",
+                              "Passphrase changed. Other devices have been signed out.")
+
+
+@app.get("/settings/backups")
+def backups_page(request: Request):
     # A previously uploaded file waiting for confirmation.
     staged = None
     staged_path = jobs.resolve_backup(f"{jobs.BACKUP_PREFIX}{jobs.UPLOAD_NAME}.db")
@@ -1295,14 +1407,24 @@ def history_page(request: Request, conn=Depends(db_session)):
             staged["name"] = f"{jobs.BACKUP_PREFIX}{jobs.UPLOAD_NAME}.db"
         except Exception:
             staged = None
-
-    for s in snaps:
-        s["date_only"] = (s["taken_at"] or "")[:10]
-    return render(request, "history.html", nav="history", snaps=snaps, series=series,
+    return render(request, "settings.html", nav="settings", section="backups",
                   backups=jobs.list_backups(), backup_dir=jobs.backup_dir(),
-                  staged=staged,
-                  backup_retention=config.BACKUP_RETENTION_DAYS,
-                  backup_hours=config.BACKUP_INTERVAL_HOURS)
+                  staged=staged, backup_enabled=config.BACKUP_ENABLED)
+
+
+@app.get("/settings/whats-new")
+def whats_new_page(request: Request, conn=Depends(db_session)):
+    # Opening the full list counts as reading it, so the pop-up doesn't cover it.
+    if settings.unseen(conn):
+        settings.mark_seen(conn)
+    return render(request, "settings.html", nav="settings", section="whats-new",
+                  releases=RELEASES)
+
+
+@app.post("/settings/whats-new/seen")
+def whats_new_seen(conn=Depends(db_session)):
+    settings.mark_seen(conn)
+    return {"ok": True}
 
 
 # Symbols people paste in alongside a number. Stripped before parsing.
@@ -1832,9 +1954,18 @@ def delete_account(account_id: int, conn=Depends(db_session)):
 def delete_item(item_id: int, conn=Depends(db_session)):
     if not conn.execute("SELECT 1 FROM items WHERE id=?", (item_id,)).fetchone():
         return RedirectResponse("/items?err=Item+not+found", 303)
+    # Records pointing at the item would block the delete. Its money transfers go with
+    # it, leaving the other side's balance as it is; holdings it paid for keep their lots.
+    moves = conn.execute("DELETE FROM transfers WHERE from_item_id=? OR to_item_id=?",
+                         (item_id, item_id)).rowcount
+    conn.execute("UPDATE lots SET funding_item_id=NULL WHERE funding_item_id=?", (item_id,))
     conn.execute("DELETE FROM items WHERE id=?", (item_id,))
     conn.commit()
-    return RedirectResponse("/items?msg=Deleted", 303)
+    msg = "Deleted"
+    if moves:
+        msg += (f", with {moves} money transfer record{'' if moves == 1 else 's'}."
+                " Other balances are unchanged")
+    return RedirectResponse("/items?msg=" + quote_plus(msg), 303)
 
 
 @app.post("/items/{item_id}/refresh")
@@ -1983,17 +2114,17 @@ def run_backup():
     try:
         info = jobs.backup_database(label="manual")
     except Exception as exc:
-        return RedirectResponse("/history?err=" + quote_plus(f"Backup failed: {exc}"), 303)
+        return RedirectResponse("/settings/backups?err=" + quote_plus(f"Backup failed: {exc}"), 303)
 
     # Say what actually went into it. A backup of an empty database is the one
     # thing you must not discover later, at the point you try to restore it.
     items = jobs.count_items(os.path.join(jobs.backup_dir(), info["file"]))
     if items == 0:
-        return RedirectResponse("/history?err=" + quote_plus(
+        return RedirectResponse("/settings/backups?err=" + quote_plus(
             f"{info['file']} was written but it is EMPTY — the database has no items "
             "in it. Do not rely on this one; restore an earlier backup instead."), 303)
     return RedirectResponse(
-        "/history?msg=" + quote_plus(f"Backup written: {info['file']} ({items} items)"), 303
+        "/settings/backups?msg=" + quote_plus(f"Backup written: {info['file']} ({items} items)"), 303
     )
 
 
@@ -2001,7 +2132,7 @@ def run_backup():
 def download_backup(name: str):
     path = jobs.resolve_backup(name)
     if not path:
-        return RedirectResponse("/history?err=No+such+backup", 303)
+        return RedirectResponse("/settings/backups?err=No+such+backup", 303)
     return FileResponse(path, media_type="application/x-sqlite3", filename=name)
 
 
@@ -2015,14 +2146,14 @@ def delete_backup(name: str = Form(...)):
     """
     path = jobs.resolve_backup(name)
     if not path:
-        return RedirectResponse("/history?err=No+such+backup", 303)
+        return RedirectResponse("/settings/backups?err=No+such+backup", 303)
 
     remaining = [b for b in jobs.list_backups() if b["name"] != name]
     try:
         os.remove(path)
     except OSError as exc:
         return RedirectResponse(
-            "/history?err=" + quote_plus(f"Could not delete {name}: {exc}"), 303)
+            "/settings/backups?err=" + quote_plus(f"Could not delete {name}: {exc}"), 303)
 
     # Older backups can have -wal/-shm beside them; without this they pile up as
     # orphans that nothing lists and nothing ever cleans.
@@ -2031,7 +2162,7 @@ def delete_backup(name: str = Form(...)):
     msg = f"Deleted {name}"
     if not remaining:
         msg += " — that was your last backup, so take a fresh one now"
-    return RedirectResponse("/history?msg=" + quote_plus(msg), 303)
+    return RedirectResponse("/settings/backups?msg=" + quote_plus(msg), 303)
 
 
 @app.get("/backups/export.json")
@@ -2085,7 +2216,7 @@ async def upload_backup(file: UploadFile = File(...)):
     raw = (file.filename or "").lower()
     if not (raw.endswith(".db") or raw.endswith(".json")):
         return RedirectResponse(
-            "/history?err=" + quote_plus("Upload a .db backup or a .json export"), 303)
+            "/settings/backups?err=" + quote_plus("Upload a .db backup or a .json export"), 303)
 
     os.makedirs(jobs.backup_dir(), exist_ok=True)
     staged = os.path.join(jobs.backup_dir(), f"{jobs.BACKUP_PREFIX}{jobs.UPLOAD_NAME}.db")
@@ -2105,10 +2236,10 @@ async def upload_backup(file: UploadFile = File(...)):
         for path in (tmp, staged):
             if os.path.exists(path):
                 os.remove(path)
-        return RedirectResponse("/history?err=" + quote_plus(f"Upload rejected: {exc}"), 303)
+        return RedirectResponse("/settings/backups?err=" + quote_plus(f"Upload rejected: {exc}"), 303)
 
     return RedirectResponse(
-        "/history?msg=" + quote_plus(f"'{file.filename}' staged — review it below, "
+        "/settings/backups?msg=" + quote_plus(f"'{file.filename}' staged — review it below, "
                                      "then type RESTORE to apply") + "#staged", 303)
 
 
@@ -2116,14 +2247,14 @@ async def upload_backup(file: UploadFile = File(...)):
 def restore_backup(name: str = Form(...), confirm: str = Form("")):
     if confirm.strip().upper() != "RESTORE":
         return RedirectResponse(
-            "/history?err=" + quote_plus("Type RESTORE to confirm — nothing was changed"), 303
+            "/settings/backups?err=" + quote_plus("Type RESTORE to confirm — nothing was changed"), 303
         )
     try:
         info = jobs.restore_backup(name)
     except Exception as exc:
-        return RedirectResponse("/history?err=" + quote_plus(f"Restore failed: {exc}"), 303)
+        return RedirectResponse("/settings/backups?err=" + quote_plus(f"Restore failed: {exc}"), 303)
     return RedirectResponse(
-        "/history?msg=" + quote_plus(
+        "/settings/backups?msg=" + quote_plus(
             f"Restored {info['restored']} — your previous data was saved as {info['safety_copy']}"
         ),
         303,

@@ -1,0 +1,5 @@
+<div class="card">
+  <h2>What's new</h2>
+  <p class="small muted">You're on version {{ version }}.</p>
+  {% for release in releases %}{% include "_release.html" %}{% endfor %}
+</div>

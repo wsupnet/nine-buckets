@@ -95,7 +95,17 @@ APP_PASSWORD=dev-passphrase SEED_DEMO=1 DB_PATH=/tmp/nb-dev/networth.db \
 
 The app doesn't load `.env` on its own outside Docker; export it first with
 `set -a; . ./.env; set +a`. Production runs Python 3.12 (see the `Dockerfile`), so develop on
-3.12 where possible. There is no automated test suite yet.
+3.12 where possible.
+
+### Tests
+
+```bash
+.venv/bin/python -m unittest
+```
+
+Takes a few seconds and needs nothing beyond `requirements.txt`. The tests use a temporary database
+and no network, so they never touch your data. They cover the calculations, lots and transfers,
+sign-in, settings, backups and the importer, but not the browser JavaScript or the live price feeds.
 
 ## 3. Configuration reference
 
@@ -104,7 +114,7 @@ The app doesn't load `.env` on its own outside Docker; export it first with
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `APP_PASSWORD` | *(generated, `.env`)* | Sign-in passphrase, min. 8 characters; a placeholder is refused. Empty = generated on first start, printed once in the log, and kept in the data folder as `.app_password`. A value set here always wins over the generated one. |
+| `APP_PASSWORD` | *(generated, `.env`)* | Sign-in passphrase, min. 8 characters; a placeholder is refused. Empty = generated on first start, printed once in the log, and kept in the data folder as `.app_password`. A value set here wins over the generated one; a passphrase changed in **Settings** wins over both. |
 | `NETWORTH_DATA` | `./data` (`.env`) | The host folder mounted at `/data`: database, session secret and `backups/`. On a NAS, put it outside the project folder. (Not `APPDATA`: Windows already defines that name.) |
 | `SECRET_KEY` | *(generated, `.env`)* | Session-signing key. Empty = generated once and stored next to the database. |
 | `TZ` | `UTC` (`.env`) | Container timezone; sets log times. Backup filenames are always UTC. |
@@ -115,10 +125,10 @@ The app doesn't load `.env` on its own outside Docker; export it first with
 | `SEED_DEMO` | `0` | `1` inserts a fictional sample portfolio into an **empty** database. |
 | `REFRESH_ENABLED` | `1` | Scheduled price and FX refresh. |
 | `REFRESH_ON_START` | `1` | Also refresh when the app starts. |
-| `REFRESH_INTERVAL_HOURS` | `24` | Refresh cadence. |
+| `REFRESH_INTERVAL_HOURS` | `24` | Refresh cadence. Default only: a value saved in **Settings** wins. |
 | `BACKUP_ENABLED` | `1` | Scheduled backups. |
-| `BACKUP_INTERVAL_HOURS` | `24` | Backup cadence. |
-| `BACKUP_RETENTION_DAYS` | `30` | Days of backups to keep. |
+| `BACKUP_INTERVAL_HOURS` | `24` | Backup cadence. Default only: a value saved in **Settings** wins. |
+| `BACKUP_RETENTION_DAYS` | `30` | Days of backups to keep. Default only: a value saved in **Settings** wins. |
 | `BACKUP_DIR` | `/data/backups` | Where backups are written. Leave unset to keep them in the data folder. |
 | `LOG_LEVEL` | `INFO` | Python log level. |
 
@@ -128,6 +138,11 @@ The published port is the `ports:` mapping in `docker-compose.yml`, not a variab
 
 - **One shared passphrase**, compared in constant time, then a signed session cookie
   (`SameSite=Lax`, 30 days by default). There are no user accounts and no 2FA.
+- **Changing the passphrase** (Settings → Passphrase) needs the current one and signs out every
+  other browser. Only a salted PBKDF2 hash is stored, in `/data/.passphrase_hash`. It's kept out of
+  the database so that restoring a backup never changes how you sign in, and no backup or export
+  contains it. It wins over `APP_PASSWORD`; to go back, delete the file and restart.
+  Every device then has to sign in again.
 - **Failed logins are throttled per connecting address:** 8 free attempts, then one attempt per
   2 minutes until 15 minutes pass with no failure. It's a cooldown rather than a lockout because,
   behind Docker's port mapping, every client may appear as the same gateway address.
@@ -148,7 +163,8 @@ The published port is the `ports:` mapping in `docker-compose.yml`, not a variab
   behind the login are sent `Cache-Control: no-store`. FastAPI's `/docs` pages are switched off.
 - **Uploads are capped:** 100 MB for a backup to restore, 25 MB for a spreadsheet to import.
 - **Signing out clears this browser only.** Sessions are signed cookies with no server-side
-  list, so a copied cookie stays valid until it expires. To sign every browser out, delete
+  list, so a copied cookie stays valid until it expires or the passphrase is changed in Settings. To
+  sign every browser out without changing it, delete
   `.session_secret` in the data folder (or change `SECRET_KEY`) and restart.
 - **Treat the network as the main control.** Keep it on your LAN or behind a VPN, and set
   `SESSION_HTTPS_ONLY=1` if you put HTTPS in front of it.
@@ -160,9 +176,11 @@ The published port is the `ports:` mapping in `docker-compose.yml`, not a variab
 | Live database | `DB_PATH` (`/data/networth.db`) | SQLite in WAL mode |
 | Session secret | `/data/.session_secret` | Only when `SECRET_KEY` is empty |
 | Generated passphrase | `/data/.app_password` | Only when `APP_PASSWORD` is empty |
+| Passphrase set in Settings | `/data/.passphrase_hash` | Hash only; absent until you change it in the app |
+| Last passphrase change | `/data/.passphrase_changed` | Random id, not a secret. Leave it: it keeps signed-out devices out after a passphrase reset |
 | Backups | `/data/backups` | `networth-YYYY-MM-DD.db`, plus `-manual` and `-pre-restore` copies; also staged uploads waiting for confirmation |
 
-All three live in **one host folder**, mounted at `/data`: `./data` next to
+All of these live in **one host folder**, mounted at `/data`: `./data` next to
 `docker-compose.yml` by default, or `NETWORTH_DATA` from `.env`. The startup log names the
 folder and how many items the database holds, and warns if it created a new, empty database
 or if `/data` isn't mounted at all.
@@ -171,8 +189,8 @@ or if `/data` isn't mounted at all.
 does anything that replaces the whole project folder, such as some NAS Docker apps when
 updating. If yours does that, set `NETWORTH_DATA` to a folder outside the project.
 
-**Automatic backups** run at startup and every `BACKUP_INTERVAL_HOURS`, using SQLite's
-`VACUUM INTO` (safe while the app is writing), and are pruned after `BACKUP_RETENTION_DAYS`
+**Automatic backups** run at startup and every 24 hours (set in Settings), using SQLite's
+`VACUUM INTO` (safe while the app is writing), and are pruned after the number of days set there
 together with any `-wal`/`-shm`/`-journal` files beside them. Each backup is one self-contained
 file in rollback-journal mode, and the app only ever opens backups read-only and immutable
 (listing, item counts, the upload preview, restore), so nothing is created beside them. A backup is
@@ -180,7 +198,7 @@ file in rollback-journal mode, and the app only ever opens backups read-only and
 that failed to mount would be snapshotted as an empty file and become your "latest" backup. Every
 backup is listed with its **item count** for the same reason.
 
-**In the app (History → Backups & export):**
+**In the app (Settings → Backups):**
 
 - **Back up now**, **Download** (a single self-contained `.db` to your device, the only copy that
   survives losing the host), **Delete**.
@@ -405,6 +423,12 @@ before that.
   `localStorage`. The Accounts List view is the quickest place for a monthly update: every
   balance is an inline field in the item's own currency.
 
+- **Settings** are stored in the `settings` table and apply on every device. They're part of
+  backups: restoring one brings back its settings, except that a backup from before settings
+  existed leaves the current ones alone. `/` redirects to the chosen start page.
+- **Release notes** live in `app/version.py`; the top entry is the running version. After an
+  update a pop-up lists every release newer than the last one dismissed. A new install shows none.
+
 ## 14. Operations
 
 - **Healthcheck:** `GET /healthz`; `docker compose ps` shows healthy/unhealthy.
@@ -423,6 +447,7 @@ before that.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Don't know the passphrase | It was generated on first start | Open `.app_password` in the data folder, or `docker compose exec networth cat /data/.app_password` |
+| Forgot the passphrase you set in Settings | It replaced the one in `.env` | Delete `.passphrase_hash` in the data folder and restart, then sign in with the `.env` or generated passphrase |
 | Your own passphrase stopped working; log says `generated passphrase … is in use` | `.env` wasn't read (different folder or compose file) | Start it from the project folder that holds `.env` |
 | `APP_PASSWORD is still the placeholder` | Set to a placeholder value | Set a real passphrase, or delete the line to have one generated |
 | Container restarts in a loop | Placeholder password or unwritable data folder | `docker logs networth`: the error names the fix |

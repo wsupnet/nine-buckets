@@ -1,0 +1,6 @@
+{# One release's notes. Used by the update pop-up and by Settings > What's new. #}
+<section class="release">
+  <h3>{{ release.title }}</h3>
+  <p class="small muted">Version {{ release.version }} · {{ release.date }}</p>
+  <ul>{% for change in release.changes %}<li>{{ change }}</li>{% endfor %}</ul>
+</section>

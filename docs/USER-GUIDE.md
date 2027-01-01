@@ -45,14 +45,16 @@ yourself; prices for stocks, crypto and metals are looked up automatically.
 ## Signing in
 
 Open the app's address in your browser (for example `http://your-nas:8000`) and enter the
-passphrase. You stay signed in for 30 days on that device. **Sign out** is at the top right.
+passphrase. You stay signed in for 30 days on that device. **Sign out** is at
+the end of the menu.
 
 After several wrong passphrases the page asks you to wait a little before trying again. That's
 normal and protects your data.
 
 ## A quick tour
 
-The menu across the top:
+The menu runs across the top, or down the side if you prefer (see
+[Settings](#settings)). On a phone, tap **Menu**:
 
 | Page | What it's for |
 |---|---|
@@ -62,7 +64,8 @@ The menu across the top:
 | **Accounts** | The same items grouped by *where* they sit. The easiest page for monthly updates |
 | **Business** | A balance sheet for each business you own: what it owns, what it owes, and your share of the equity |
 | **Allocation** | Your targets, how far off each bucket is, and what to buy or sell to get back on track |
-| **History** | Your net worth over time, monthly snapshots, and backups |
+| **History** | Your net worth over time, and monthly snapshots |
+| **Settings** | Menu and theme, your passphrase, backups, and what's new |
 
 Handy things that work everywhere:
 
@@ -136,7 +139,7 @@ About 10–15 minutes, with your statements open:
    like "October" if you like.
 6. **Check your buckets** on **Allocation**. The **To rebalance** column says roughly how much to
    buy or sell in each bucket to match your targets.
-7. **Download a backup** now and then: **History → Backups & export → ⋯ → Download**.
+7. **Download a backup** now and then: **Settings → Backups → ⋯ → Download**.
 
 ## How to…
 
@@ -227,10 +230,20 @@ isn't deleted; its past gains still count. If you buy it again, it comes back on
 | **Realized** | Gain or loss you've actually locked in by selling. The oldest purchases are counted as sold first |
 | **Premium** (metals) | What the dealer charged above the metal's market price |
 
+## Settings
+
+- **General:** choose a top bar or a side bar, a light or dark theme, and which page opens first.
+  These save as you change them and apply on every device. You can also set how often prices
+  refresh and backups run, and how long backups are kept.
+- **Passphrase:** change the passphrase you sign in with. Your other devices are signed out. If you
+  forget the new one, ask whoever runs the app to reset it.
+- **Backups:** download, restore or take a backup (see below).
+- **What's new:** what changed in each version. After an update, the newest notes also pop up once.
+
 ## Keeping your data safe
 
-- **Automatic backups** are taken every day and kept for 30 days. See them under **History →
-  Backups & export**.
+- **Automatic backups** are taken every day and kept for 30 days. See them under **Settings →
+  Backups**.
 - **Back up now** makes one immediately, for example before a big change.
 - **⋯ → Download** saves a single backup file to your computer. Do this now and then, so you have a
   copy even if the device running the app fails.
@@ -248,7 +261,7 @@ shown, then try again.
 
 **The app is empty after an update.** Don't re-enter anything. Your data is almost certainly still
 safe in a backup: ask whoever runs the app to check the data folder, or restore the newest backup
-that shows items under **History → Backups & export**.
+that shows items under **Settings → Backups**.
 
 **My debts don't show in the bucket chart.** That's by design. Debts lower your net worth, but the
 buckets describe only what you own. The Allocation page notes the difference at the top.

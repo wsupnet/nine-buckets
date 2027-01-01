@@ -24,6 +24,8 @@ backups/
 *.part
 .session_secret
 .app_password
+.passphrase_hash*
+.passphrase_changed*
 .write-probe
 *.log
 *.csv

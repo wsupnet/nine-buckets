@@ -48,6 +48,8 @@ services:
       # Keep 0. Set to 1 only if you want the sample portfolio to explore.
       SEED_DEMO: "0"
 
+      # The two intervals and the retention below are defaults: a value saved in
+      # the app under Settings wins over them.
       # ---- Prices & FX ---------------------------------------------------
       REFRESH_ENABLED: "1"
       REFRESH_ON_START: "1"

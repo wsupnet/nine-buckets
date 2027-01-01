@@ -13,7 +13,9 @@ import sys
 from .db import connect, init_db
 from .jobs import backup_database
 
-TABLES = ["business_lines", "business_sheets", "lots", "snapshot_lines", "snapshots",
+# Anything that refers to items comes before them, or the delete is refused.
+TABLES = ["business_lines", "business_sheets", "lots", "transfers", "holding_transfers",
+          "import_batches", "snapshot_items", "snapshot_lines", "snapshots",
           "items", "accounts"]
 
 
@@ -41,7 +43,7 @@ def main(argv=None):
     before = counts(conn)
     print("Current contents:")
     for k, v in before.items():
-        print(f"  {k:<15} {v}")
+        print(f"  {k:<17} {v}")
 
     if not args.yes:
         print("\nNothing changed. Re-run with --yes to actually clear the data.")
@@ -71,7 +73,7 @@ def main(argv=None):
     after = counts(conn)
     print("\nAfter reset:")
     for k, v in after.items():
-        print(f"  {k:<15} {v}")
+        print(f"  {k:<17} {v}")
     conn.close()
     print("\nDone. Restart the app and start entering your own data.")
     return 0

@@ -12,7 +12,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from . import config, prices
+from . import config, prices, settings
 from .db import DB_PATH, connect, now_iso
 
 log = logging.getLogger("networth.jobs")
@@ -123,8 +123,8 @@ def open_readonly(path):
     """Open a backup or staged upload without writing anything beside it.
 
     mode=ro alone still creates -wal/-shm for a WAL-mode file, and they outlive the
-    connection — which is how listing the backups on every History page load
-    littered the folder. immutable=1 tells SQLite nothing else is writing the file,
+    connection — which is how listing the backups on every page load littered the
+    folder. immutable=1 tells SQLite nothing else is writing the file,
     so it takes no locks and needs no sidecars. Never use it on the live database.
     """
     return sqlite3.connect(f"file:{quote(path)}?mode=ro&immutable=1", uri=True)
@@ -193,6 +193,17 @@ def resolve_backup(name):
 UPLOAD_NAME = "uploaded-restore"
 
 
+def check_settings_table(con):
+    """Refuse a file whose settings table this app can't read.
+
+    Every page reads it, and unlike other tables it can't be repaired after a
+    restore. Not having one is fine: the file is from before settings existed.
+    """
+    cols = {r[1] for r in con.execute("PRAGMA table_info(settings)")}
+    if cols and not {"key", "value"} <= cols:
+        raise ValueError("Its settings table isn't one this app can read")
+
+
 def inspect_db(path):
     """Summarise a candidate .db so you can confirm it's the right file first."""
     con = open_readonly(path)
@@ -205,6 +216,7 @@ def inspect_db(path):
         if "items" not in have or "buckets" not in have:
             raise ValueError("That doesn't look like a Net Worth database "
                              "(no items/buckets tables)")
+        check_settings_table(con)
 
         def count(table):
             return con.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"] \
@@ -317,7 +329,15 @@ def restore_backup(name):
     if not src_path:
         raise ValueError(f"No such backup: {name}")
 
-    safety = backup_database(label="pre-restore")
+    conn = connect()
+    try:
+        previous = settings.stored(conn)
+    finally:
+        conn.close()
+
+    # No pruning here: past the retention limit, it would delete the very file that
+    # is about to be restored.
+    safety = backup_database(label="pre-restore", prune=False)
 
     src = open_readonly(src_path)
     dst = sqlite3.connect(DB_PATH, timeout=15)
@@ -325,6 +345,7 @@ def restore_backup(name):
         # Sanity-check the file before letting it overwrite live data.
         if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError(f"{name} failed its integrity check — not restoring")
+        check_settings_table(src)
         with dst:
             src.backup(dst)
     finally:
@@ -335,7 +356,27 @@ def restore_backup(name):
     # update leaves the live database missing whatever that update added, and the
     # first page to touch it dies with "no such table"/"no such column" — the same
     # migration that runs at startup has to run here too.
-    upgrade_restored()
+    try:
+        upgrade_restored()
+        conn = connect()
+        try:
+            settings.carry_over(conn, previous)
+        finally:
+            conn.close()
+        load_schedule()
+    except Exception as exc:
+        # Don't leave the app on a database it can't use: put the old one back.
+        log.exception("restoring %s failed; putting the previous data back", name)
+        src = open_readonly(os.path.join(backup_dir(), safety["file"]))
+        dst = sqlite3.connect(DB_PATH, timeout=15)
+        try:
+            with dst:
+                src.backup(dst)
+        finally:
+            src.close()
+            dst.close()
+        load_schedule()
+        raise ValueError(f"{exc}. Your previous data was put back") from exc
 
     return {"restored": name, "safety_copy": safety["file"]}
 
@@ -346,7 +387,7 @@ def upgrade_restored():
     init_db()
 
 
-def backup_database(label=None, skip_if_empty=False):
+def backup_database(label=None, skip_if_empty=False, prune=True):
     """Consistent online copy via VACUUM INTO.
 
     Copying the file with `cp` while the app is writing can capture a torn database;
@@ -420,7 +461,7 @@ def backup_database(label=None, skip_if_empty=False):
             os.remove(tmp)
         raise
 
-    pruned = prune_backups(dest_dir)
+    pruned = prune_backups(dest_dir) if prune else 0
     size = os.path.getsize(dest)
     return {"file": os.path.basename(dest), "bytes": size, "pruned": pruned}
 
@@ -429,7 +470,18 @@ def prune_backups(dest_dir=None):
     dest_dir = dest_dir or backup_dir()
     if not os.path.isdir(dest_dir):
         return 0
-    cutoff = time.time() - config.BACKUP_RETENTION_DAYS * 86400
+    # Read from the database each time, since app.reset takes backups too. If it
+    # can't be read, delete nothing: the default may be shorter than what was chosen.
+    try:
+        conn = connect()
+        try:
+            keep_days = settings.load(conn)["backup_days"]
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log.warning("not pruning backups: could not read the retention setting (%s)", exc)
+        return 0
+    cutoff = time.time() - keep_days * 86400
     removed = 0
     for name in os.listdir(dest_dir):
         if not (name.startswith(BACKUP_PREFIX) and name.endswith(".db")):
@@ -459,30 +511,48 @@ async def _run_once(name, fn):
         return None
 
 
-async def _every(name, fn, interval_hours, run_at_start):
+# Hours between runs. Held in memory so the loops can notice a change made in
+# Settings without reading the database every minute.
+_schedule = {}
+
+
+def load_schedule():
+    """Pick up the saved intervals: at startup, after a change, and after a restore."""
+    conn = connect()
+    try:
+        current = settings.load(conn)
+    finally:
+        conn.close()
+    _schedule.update({k: max(1, current[k]) for k in ("refresh_hours", "backup_hours")})
+    return current
+
+
+async def _every(name, fn, key, run_at_start):
     if run_at_start:
         await _run_once(name, fn)
-    interval = max(1, interval_hours) * 3600
+    last = time.monotonic()
     while True:
-        try:
-            await asyncio.sleep(interval)
-        except asyncio.CancelledError:
-            raise
+        left = last + _schedule[key] * 3600 - time.monotonic()
+        if left > 0:
+            await asyncio.sleep(min(left, 60))
+            continue
         await _run_once(name, fn)
+        last = time.monotonic()
 
 
 def start(app):
     """Launch background loops; returns the tasks so shutdown can cancel them."""
     tasks = []
+    current = load_schedule()
 
     if config.REFRESH_ENABLED:
         log.info(
             "price refresh: every %sh (on start: %s)",
-            config.REFRESH_INTERVAL_HOURS, config.REFRESH_ON_START,
+            _schedule["refresh_hours"], config.REFRESH_ON_START,
         )
         tasks.append(asyncio.create_task(
             _every("price-refresh", refresh_all_prices,
-                   config.REFRESH_INTERVAL_HOURS, config.REFRESH_ON_START),
+                   "refresh_hours", config.REFRESH_ON_START),
             name="price-refresh",
         ))
     else:
@@ -491,11 +561,11 @@ def start(app):
     if config.BACKUP_ENABLED:
         log.info(
             "backups: every %sh into %s, keeping %s days",
-            config.BACKUP_INTERVAL_HOURS, backup_dir(), config.BACKUP_RETENTION_DAYS,
+            _schedule["backup_hours"], backup_dir(), current["backup_days"],
         )
         tasks.append(asyncio.create_task(
             _every("backup", lambda: backup_database(skip_if_empty=True),
-                   config.BACKUP_INTERVAL_HOURS, True),
+                   "backup_hours", True),
             name="backup",
         ))
     else:

@@ -1,0 +1,57 @@
+{% macro choice(key, legend) %}
+<fieldset class="setting">
+  <legend>{{ legend }}</legend>
+  <div class="segmented">
+    {% for value, label in choices[key] %}
+    <label><input type="radio" name="{{ key }}" value="{{ value }}"
+      {{ 'checked' if prefs[key] == value }}><span>{{ label }}</span></label>
+    {% endfor %}
+  </div>
+</fieldset>
+{% endmacro %}
+
+{% macro number(key, label, unit, help) %}
+<div class="field">
+  <label for="{{ key }}">{{ label }}</label>
+  <div class="with-unit">
+    <input id="{{ key }}" name="{{ key }}" value="{{ prefs[key] }}" inputmode="numeric" required>
+    <span class="muted small">{{ unit }}</span>
+  </div>
+  <div class="hint">{{ help }}</div>
+</div>
+{% endmacro %}
+
+<div class="card">
+  <h2>Appearance</h2>
+  <p class="small muted">Changes save right away and apply on every device.</p>
+  <form method="post" action="/settings/appearance" data-autosave>
+    {{ choice('layout', 'Menu') }}
+    {{ choice('theme', 'Theme') }}
+    <div class="setting">
+      <label for="start_page">Start page</label>
+      <select id="start_page" name="start_page">
+        {% for value, label in choices.start_page %}
+        <option value="{{ value }}" {{ 'selected' if prefs.start_page == value }}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <noscript><button type="submit">Save</button></noscript>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Price refresh and backups</h2>
+  <form method="post" action="/settings/schedule">
+    <div class="grid g-settings">
+      {{ number('refresh_hours', 'Refresh prices every', 'hours',
+                'Stocks, crypto, metals and exchange rates.' if refresh_enabled
+                else 'Turned off in docker-compose.yml, so this has no effect.') }}
+      {{ number('backup_hours', 'Back up every', 'hours',
+                'Saved in the data folder.' if backup_enabled
+                else 'Turned off in docker-compose.yml, so this has no effect.') }}
+      {{ number('backup_days', 'Keep backups for', 'days',
+                'Older ones, including manual backups, are deleted at the next backup.') }}
+    </div>
+    <button type="submit">Save schedule</button>
+  </form>
+</div>

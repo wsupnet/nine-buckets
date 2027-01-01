@@ -48,7 +48,10 @@ app/importer.py  spreadsheet parsing, preview planning, batch commit/rollback
 app/prices.py    Yahoo / CoinGecko / gold-api
 app/auth.py      single-password gate
 app/config.py    env config + validation
+app/settings.py  preferences table, defaults, unseen release notes
+app/version.py   version number and release notes
 app/reset.py     data wipe CLI
+tests/           automated tests (python -m unittest)
 ```
 
 Templates: `dashboard · items · holdings · accounts · business · allocation · history · import · base · login`

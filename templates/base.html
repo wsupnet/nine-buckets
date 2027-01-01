@@ -1,25 +1,27 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="{{ prefs.theme }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}Nine Buckets{% endblock %}</title>
   <link rel="stylesheet" href="{{ asset('style.css') }}">
 </head>
-<body>
+<body class="layout-{{ prefs.layout }}">
 <header class="topbar">
   <div class="wrap">
     <div class="brand">Nine <span>Buckets</span></div>
-    <nav>
-      <a href="/" class="{{ 'on' if nav=='dashboard' }}">Dashboard</a>
+    <button type="button" class="nav-toggle ghost" aria-expanded="false" aria-controls="menu">Menu</button>
+    <nav id="menu">
+      <a href="/dashboard" class="{{ 'on' if nav=='dashboard' }}">Dashboard</a>
       <a href="/items" class="{{ 'on' if nav=='items' }}">Assets &amp; Liabilities</a>
       <a href="/holdings" class="{{ 'on' if nav=='holdings' }}">Holdings</a>
       <a href="/accounts" class="{{ 'on' if nav=='accounts' }}">Accounts</a>
       <a href="/business" class="{{ 'on' if nav=='business' }}">Business</a>
       <a href="/allocation" class="{{ 'on' if nav=='allocation' }}">Allocation</a>
       <a href="/history" class="{{ 'on' if nav=='history' }}">History</a>
+      <a href="/settings" class="nav-end {{ 'on' if nav=='settings' }}">Settings</a>
       {% if auth_enabled %}
-      <form method="post" action="/logout" class="inline" style="margin-left:auto">
+      <form method="post" action="/logout">
         <button class="ghost tiny" type="submit">Sign out</button>
       </form>
       {% endif %}
@@ -32,6 +34,17 @@
   {% if error %}<div class="toast err">{{ error }}</div>{% endif %}
   {% block content %}{% endblock %}
 </main>
+
+{% if news %}
+<dialog id="whats-new" class="news" aria-labelledby="whats-new-title">
+  <h2 id="whats-new-title">What's new in Nine Buckets</h2>
+  {% for release in news %}{% include "_release.html" %}{% endfor %}
+  <form method="dialog" class="news-actions">
+    <a href="/settings/whats-new">All release notes</a>
+    <button type="submit" autofocus>Got it</button>
+  </form>
+</dialog>
+{% endif %}
 
 <script src="{{ asset('app.js') }}"></script>
 <script src="{{ asset('inline.js') }}"></script>

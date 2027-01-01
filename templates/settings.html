@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+
+<h1>Settings</h1>
+<div class="tabs">
+  {% for key, path, label in [
+    ('general', '/settings', 'General'),
+    ('passphrase', '/settings/passphrase', 'Passphrase'),
+    ('backups', '/settings/backups', 'Backups'),
+    ('whats-new', '/settings/whats-new', "What's new"),
+  ] %}
+  <a href="{{ path }}"{% if section == key %} class="on" aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</div>
+
+{% include "_settings_" ~ section ~ ".html" %}
+
+{% endblock %}

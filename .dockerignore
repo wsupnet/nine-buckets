@@ -18,3 +18,4 @@ DEPLOY-NAS.md
 docker-compose*.yml
 docs/
 scripts/
+tests/

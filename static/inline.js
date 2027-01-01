@@ -150,6 +150,32 @@
     }
   });
 
+  // Appearance settings: saved as they change and applied in place, so the page
+  // doesn't reload and drop whatever is half-typed in another form.
+  document.querySelectorAll("form[data-autosave]").forEach(function (form) {
+    var queue = Promise.resolve();      // one at a time, so the last change wins
+    form.addEventListener("change", function () {
+      var body = new URLSearchParams(new FormData(form));
+      queue = queue.then(function () {
+        return fetch(form.action, {
+          method: "POST", headers: { Accept: "application/json" }, body: body,
+        });
+      }).then(function (r) {
+        return r.json().then(function (j) {
+          if (!r.ok || !j.ok) {
+            toast(j.error || "Could not save", null, true);
+            return;
+          }
+          document.documentElement.dataset.theme = body.get("theme");
+          document.body.className = "layout-" + body.get("layout");
+          toast("Settings saved");
+        });
+      }).catch(function () {
+        toast("Could not reach the server — change not saved", null, true);
+      });
+    });
+  });
+
   // Seed originals so the first blur can tell whether anything changed.
   document.querySelectorAll("[data-inline-url]").forEach(function (el) {
     el.dataset.original = el.value;

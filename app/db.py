@@ -174,6 +174,12 @@ CREATE TABLE IF NOT EXISTS business_lines (
 
 CREATE INDEX IF NOT EXISTS idx_business_lines ON business_lines(sheet_id, side, id);
 
+-- Preferences changed in the app. Holds only what differs from the default.
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS coin_ids (
     ticker  TEXT PRIMARY KEY,
     coin_id TEXT NOT NULL

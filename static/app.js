@@ -188,3 +188,26 @@
     syncFunding(s.closest("form"));
   });
 })();
+
+// The folded menu on narrow screens, and the release notes shown once after an update.
+(function () {
+  "use strict";
+
+  var toggle = document.querySelector(".nav-toggle");
+  var menu = document.getElementById("menu");
+  if (toggle && menu) {
+    toggle.addEventListener("click", function () {
+      var open = menu.classList.toggle("open");
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+  }
+
+  var news = document.getElementById("whats-new");
+  if (news && news.showModal) {
+    // "close" covers the button and the Escape key. Until then it counts as unread.
+    news.addEventListener("close", function () {
+      fetch("/settings/whats-new/seen", { method: "POST", keepalive: true });
+    });
+    news.showModal();
+  }
+})();

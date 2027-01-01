@@ -5,11 +5,14 @@ on repeated failures. The network boundary (VPN/Tailscale) is still the primary
 control; this is defence in depth.
 """
 
+import hashlib
 import hmac
+import json
 import logging
 import math
 import os
 import secrets
+import threading
 import time
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -35,7 +38,8 @@ MAX_ATTEMPTS = 8
 COOLDOWN_SECONDS = 120
 WINDOW_SECONDS = 900
 
-_failures = {}  # ip -> (count, time of last failure)
+_failures = {}  # ip -> (count, time of last attempt that hasn't succeeded)
+_failures_lock = threading.Lock()
 
 
 def safe_next(target):
@@ -74,43 +78,161 @@ def _client_ip(request):
     return request.client.host if request.client else "unknown"
 
 
-def is_throttled(ip):
-    """Seconds until this address may try again; 0 when it may try now.
+def begin_attempt(ip):
+    """Claim one attempt: 0 when it may go ahead, else seconds until the next one.
+
+    Counted before the passphrase is checked, because the check is slow: guesses
+    sent together would otherwise all get through before the first one failed.
+    clear_failures() takes it back when the passphrase turns out to be right.
 
     A throttled attempt is refused without checking the password and doesn't
     count, so it can't extend the wait for anyone sharing the address.
     """
-    rec = _failures.get(ip)
-    if not rec:
+    with _failures_lock:
+        now = time.time()
+        count, last = _failures.get(ip, (0, 0.0))
+        since = now - last
+        if since > WINDOW_SECONDS:
+            count = 0
+        if count >= MAX_ATTEMPTS and since < COOLDOWN_SECONDS:
+            return max(1, math.ceil(COOLDOWN_SECONDS - since))
+        _failures[ip] = (count + 1, now)
         return 0
-    count, last = rec
-    since = time.time() - last
-    if since > WINDOW_SECONDS:
-        _failures.pop(ip, None)
-        return 0
-    if count < MAX_ATTEMPTS:
-        return 0
-    return max(0, math.ceil(COOLDOWN_SECONDS - since))
 
 
-def record_failure(ip):
-    count, last = _failures.get(ip, (0, 0.0))
-    now = time.time()
-    if now - last > WINDOW_SECONDS:
-        count = 0
-    _failures[ip] = (count + 1, now)
-    log.warning("failed login from %s (%s in window)", ip, count + 1)
+def log_failure(ip):
+    log.warning("failed login from %s (%s in window)", ip, _failures.get(ip, (0, 0))[0])
 
 
 def clear_failures(ip):
-    _failures.pop(ip, None)
+    with _failures_lock:
+        _failures.pop(ip, None)
+
+
+# A passphrase chosen in Settings. Kept as a salted hash in the data folder rather
+# than in the database, so restoring a backup never changes how you sign in and no
+# backup or JSON export carries it. It wins over APP_PASSWORD; deleting the file and
+# restarting goes back to that, which is the way in if it is forgotten.
+HASH_FILE = ".passphrase_hash"
+HASH_ROUNDS = 600_000
+
+_chosen = None  # {"id", "salt", "rounds", "hash"}, or None when not set in Settings
+
+# The id of the last passphrase chosen in Settings. It outlives HASH_FILE, so that
+# deleting that one to recover doesn't revive sessions the change had signed out.
+LAST_CHANGE_FILE = ".passphrase_changed"
+
+_last_change = None
+
+
+def _hash(password, salt, rounds):
+    return hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), bytes.fromhex(salt), rounds).hex()
+
+
+def _write_private(name, text):
+    """Written aside and renamed, so a failure part-way leaves the old file intact."""
+    path = _data_file(name)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def load_last_change():
+    global _last_change
+    try:
+        with open(_data_file(LAST_CHANGE_FILE)) as fh:
+            _last_change = fh.read().strip() or None
+    except FileNotFoundError:
+        _last_change = None
+    except (OSError, ValueError) as exc:
+        # Ignoring it could let signed-out devices back in.
+        raise RuntimeError(
+            f"Cannot read {_host_hint(LAST_CHANGE_FILE)}: {exc}\n"
+            "  Make the file readable, then start again."
+        ) from exc
+
+
+def load_chosen():
+    global _chosen
+    path = _data_file(HASH_FILE)
+    try:
+        with open(path) as fh:
+            record = json.load(fh)
+        _hash("", record["salt"], record["rounds"])
+        if not (record["id"] and isinstance(record["hash"], str)):
+            raise ValueError("incomplete")
+    except FileNotFoundError:
+        _chosen = None
+        return
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        # Falling back quietly would bring back a passphrase that was replaced.
+        raise RuntimeError(
+            f"Cannot read the passphrase set in Settings, {_host_hint(HASH_FILE)}: {exc}\n"
+            "  Make the file readable, or delete it to go back to APP_PASSWORD (or the\n"
+            "  generated passphrase), then start again."
+        ) from exc
+    _chosen = record
+
+
+def set_password(password):
+    """Replace the passphrase. Every existing session stops being valid."""
+    global _chosen, _last_change
+    salt = secrets.token_hex(16)
+    record = {"id": secrets.token_hex(8), "salt": salt, "rounds": HASH_ROUNDS,
+              "hash": _hash(password, salt, HASH_ROUNDS)}
+    # The id first: if the second write fails, the old passphrase still works.
+    _write_private(LAST_CHANGE_FILE, record["id"])
+    _write_private(HASH_FILE, json.dumps(record))
+    _chosen, _last_change = record, record["id"]
+
+
+def password_problem(new, confirm):
+    """Why `new` can't be the passphrase, or None."""
+    if new != confirm:
+        return "The two new passphrases don't match"
+    if len(new) < config.MIN_PASSWORD:
+        return f"Use at least {config.MIN_PASSWORD} characters"
+    if new != new.strip():
+        return "The passphrase can't start or end with a space"
+    if config.is_placeholder(new):
+        return "That passphrase is too easy to guess"
+    return None
+
+
+def _session_mark():
+    """Ties a session to the passphrase in use, so changing it signs other devices out.
+
+    Back on APP_PASSWORD after a change, it differs from the one before the change.
+    """
+    if _chosen:
+        return _chosen["id"]
+    return f"after:{_last_change}" if _last_change else None
+
+
+def sign_in(request):
+    request.session["auth"] = True
+    request.session["pw"] = _session_mark()
+
+
+def signed_in(request):
+    return bool(request.session.get("auth")
+                and request.session.get("pw") == _session_mark())
 
 
 def check_password(candidate: str) -> bool:
+    if _chosen:
+        return hmac.compare_digest(
+            _hash(candidate or "", _chosen["salt"], _chosen["rounds"]), _chosen["hash"])
     if not config.APP_PASSWORD:
         return False
     # Constant-time compare so response timing doesn't leak the password.
-    return hmac.compare_digest(candidate or "", config.APP_PASSWORD)
+    # As bytes: on text, compare_digest raises for anything outside ASCII.
+    return hmac.compare_digest((candidate or "").encode(), config.APP_PASSWORD.encode())
 
 
 # No 0/O, 1/l/I: it gets read off a log and typed on a phone.
@@ -135,6 +257,12 @@ def ensure_password():
     data folder (owner-only) and printed in the log only when it is created.
     """
     if not config.AUTH_ENABLED:
+        return
+    load_last_change()
+    load_chosen()
+    if _chosen:
+        log.info("Using the passphrase set in Settings. Forgotten it? Delete %s and restart.",
+                 _host_hint(HASH_FILE))
         return
     path = _data_file(".app_password")
     if config.APP_PASSWORD:
@@ -234,7 +362,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         if path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES):
             return await call_next(request)
 
-        if request.session.get("auth"):
+        if signed_in(request):
             return await call_next(request)
 
         # Inline edits are fetch() calls; a redirect would be swallowed silently

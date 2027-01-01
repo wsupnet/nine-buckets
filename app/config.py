@@ -40,8 +40,21 @@ BACKUP_RETENTION_DAYS = _int("BACKUP_RETENTION_DAYS", 30)
 BACKUP_DIR = os.environ.get("BACKUP_DIR", "").strip()
 
 
+MIN_PASSWORD = 8
+
+
 class ConfigError(RuntimeError):
     pass
+
+
+def is_placeholder(password):
+    lowered = password.lower()
+    # startswith rather than "contains", so a real passphrase like
+    # "exchange-rate-ledger" isn't rejected for containing "change".
+    return lowered.startswith("change") or lowered in {
+        "password", "passphrase", "your-long-passphrase", "your-passphrase",
+        "networth", "letmein", "secret", "admin",
+    }
 
 
 def validate():
@@ -50,19 +63,12 @@ def validate():
     # run and keeps it in the data folder. A password that *was* given is checked.
     if not AUTH_ENABLED or not APP_PASSWORD:
         return
-    if len(APP_PASSWORD) < 8:
+    if len(APP_PASSWORD) < MIN_PASSWORD:
         raise ConfigError("APP_PASSWORD must be at least 8 characters.")
 
     # A pasted compose file ships with a placeholder. Refuse it, or a deployment
     # that "just worked" would be sitting behind a password that is public.
-    lowered = APP_PASSWORD.lower()
-    # startswith rather than "contains", so a real passphrase like
-    # "exchange-rate-ledger" isn't rejected for containing "change".
-    placeholder = lowered.startswith("change") or lowered in {
-        "password", "passphrase", "your-long-passphrase", "your-passphrase",
-        "networth", "letmein", "secret", "admin",
-    }
-    if placeholder:
+    if is_placeholder(APP_PASSWORD):
         raise ConfigError(
             f"APP_PASSWORD is still the placeholder value ({APP_PASSWORD!r}).\n"
             "  Replace it with your own passphrase, or delete the line to have one\n"

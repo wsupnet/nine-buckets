@@ -1,0 +1,36 @@
+<div class="card">
+  <h2>Change passphrase</h2>
+  {% if auth_enabled %}
+  <p class="small muted">Every other device is signed out and needs the new passphrase.</p>
+  <form method="post" action="/settings/passphrase" style="max-width:380px">
+    <div class="field">
+      <label for="current">Current passphrase</label>
+      <input id="current" name="current" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label for="new">New passphrase</label>
+      <input id="new" name="new" type="password" autocomplete="new-password"
+             minlength="{{ min_password }}" required>
+      <div class="hint">At least {{ min_password }} characters. Four or five random words work well.</div>
+    </div>
+    <div class="field">
+      <label for="confirm">New passphrase again</label>
+      <input id="confirm" name="confirm" type="password" autocomplete="new-password"
+             minlength="{{ min_password }}" required>
+    </div>
+    <button type="submit">Change passphrase</button>
+  </form>
+  {% else %}
+  <p class="muted">Sign-in is turned off (<code>AUTH_ENABLED</code> is 0 in
+  <code>docker-compose.yml</code>), so there is no passphrase to change.</p>
+  {% endif %}
+</div>
+
+{% if auth_enabled %}
+<div class="card">
+  <h2>If you forget it</h2>
+  <p class="small muted" style="margin-bottom:0">Delete <code>.passphrase_hash</code> from the app's data folder
+  and restart the app. You can then sign in with the passphrase from <code>.env</code>, or the
+  generated one if you never set one there. Your data isn't affected.</p>
+</div>
+{% endif %}
